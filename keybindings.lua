@@ -12,7 +12,8 @@ function VimwikiMarkdownPreview()
         return
     end
     -- Run the script with --index-wiki flag
-    local command = string.format('bash %s --index-wiki', vim.fn.shellescape(script_path))
+    -- shellescape(..., 1) also escapes characters that :! would expand (%, #, !)
+    local command = string.format('bash %s --index-wiki', vim.fn.shellescape(script_path, 1))
     vim.cmd('silent !' .. command)
 end
 map('n', '<leader>mip', VimwikiMarkdownPreview, opts)
@@ -40,11 +41,11 @@ function VimwikiConvertCurrent()
         return
     end
     -- Explicitly construct the command string
-    local command = "bash " .. vim.fn.shellescape(script_path) .. " --convert " .. current_file
+    local command = "bash " .. vim.fn.shellescape(script_path, 1) .. " --convert " .. vim.fn.shellescape(current_file, 1)
     vim.notify("Running command: " .. command, vim.log.levels.INFO) -- Debugging: Print the command being run
     -- Run the command
     vim.cmd('silent !' .. command)
-    vim.notify('Conversion and opening in qutebrowser completed.', vim.log.levels.INFO)
+    vim.notify('Conversion and opening in browser completed.', vim.log.levels.INFO)
 end
 
 map('n', '<leader>mp', VimwikiConvertCurrent, opts)
