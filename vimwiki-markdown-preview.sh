@@ -27,16 +27,17 @@ RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 BLUE='\033[0;34m'
-CYAN='\033[0;36m'
 
 # ============================
 # Configuration Constants
 # ============================
 
-# Absolute paths ensure the script can be run from any directory
-SOURCE_DIR="$HOME/vimwiki"                   # Source Vimwiki directory
-TEMP_DIR="/tmp/vimwikihtml"                  # Temporary HTML output directory
-CSS_FILE="$HOME/.local/share/nvim/style.css" # Path to the CSS file for styling
+# Absolute paths ensure the script can be run from any directory.
+# Each default can be overridden with the environment variable shown.
+SOURCE_DIR="${VIMWIKI_DIR:-$HOME/vimwiki}"                    # Source Vimwiki directory
+TEMP_DIR="/tmp/vimwikihtml"                                   # Temporary HTML output directory
+CSS_FILE="${VIMWIKI_CSS:-$HOME/.local/share/nvim/style.css}"  # Path to the CSS file for styling
+BROWSER_CMD="${VIMWIKI_BROWSER:-qutebrowser}"                 # Browser used to open the HTML
 CONCURRENT_JOBS=4                            # Number of concurrent pandoc processes
 LOG_FILE="$TEMP_DIR/conversion.log"          # Log file to track conversions
 ERROR_LOG_FILE="$TEMP_DIR/error.log"         # Log file to track errors
@@ -46,7 +47,7 @@ VERSION="1.0.0"                               # Script version
 # Dependencies
 # ============================
 
-DEPENDENCIES=("pandoc" "sed" "qutebrowser" "find" "rsync" "grep" "mkdir" "basename" "diff")
+DEPENDENCIES=("pandoc" "sed" "$BROWSER_CMD" "find" "rsync" "grep" "mkdir" "basename" "diff")
 
 # ============================
 # Logging Functions
@@ -180,7 +181,9 @@ extract_title() {
     title=$(grep -m1 '^title:' "$md_file" | sed 's/title: //') || true
     if [[ -z "$title" ]]; then
         # If no title found, use the filename without extension
-        title=$(basename "$md_file" .md.old)
+        title=$(basename "$md_file")
+        title="${title%.old}"
+        title="${title%.md}"
     fi
     echo "$title"
 }
@@ -189,7 +192,7 @@ extract_title() {
 convert_md_to_html() {
     local md_old_file="$1"  # Path to the .md.old file
     # Determine the relative path from TEMP_DIR
-    local relative_path="${md_old_file#$TEMP_DIR/}"
+    local relative_path="${md_old_file#"$TEMP_DIR"/}"
     # Remove .md.old extension
     relative_path="${relative_path%.md.old}"
     # Determine the output HTML file path
@@ -207,12 +210,12 @@ convert_md_to_html() {
 
     # Use pandoc to convert Markdown to HTML with CSS and metadata
     if [[ -f "$CSS_FILE" ]]; then
-        if ! pandoc -f markdown -s --css="$CSS_FILE" --metadata title="$title" "$md_old_file" -o "$temp_html_file"; then
+        if ! pandoc -f markdown -t html -s --css="$CSS_FILE" --metadata title="$title" "$md_old_file" -o "$temp_html_file"; then
             handle_error "Failed to convert '$md_old_file' to HTML." "$EXIT_CONVERSION"
         fi
     else
         log_warning "CSS file '$CSS_FILE' not found. Skipping CSS for '$md_old_file'."
-        if ! pandoc -f markdown -s --metadata title="$title" "$md_old_file" -o "$temp_html_file"; then
+        if ! pandoc -f markdown -t html -s --metadata title="$title" "$md_old_file" -o "$temp_html_file"; then
             handle_error "Failed to convert '$md_old_file' to HTML." "$EXIT_CONVERSION"
         fi
     fi
@@ -237,9 +240,9 @@ convert_md_to_html() {
         handle_error "Failed to adjust extensionless links in '$temp_html_file'." "$EXIT_CONVERSION"
     fi
 
-    # Adjust src attributes for images to prepend /tmp/vimwikihtml
+    # Adjust src attributes for images to prepend TEMP_DIR
     log_info "Adjusting image paths in '$temp_html_file'..."
-    if ! sed -i -E 's|(<img[^>]*src=")(/[^"]*)(")|\1/tmp/vimwikihtml\2\3|g' "$temp_html_file"; then
+    if ! sed -i -E 's|(<img[^>]*src=")(/[^"]*)(")|\1'"$TEMP_DIR"'\2\3|g' "$temp_html_file"; then
         handle_error "Failed to adjust image paths in '$temp_html_file'." "$EXIT_CONVERSION"
     fi
 
@@ -288,13 +291,19 @@ synchronize_markdown() {
 rename_md_files() {
     log_info "Renaming new or modified .md files to .md.old in '$TEMP_DIR'..."
 
-    # Find all .md files in TEMP_DIR
-    find "$TEMP_DIR" -type f -name '*.md' | while IFS= read -r md_file; do
+    # Find all .md files in TEMP_DIR. The loop runs in a pipeline subshell, so the
+    # background conversions are throttled and waited for inside that subshell.
+    find "$TEMP_DIR" -type f -name '*.md' | { while IFS= read -r md_file; do
+        # Keep at most CONCURRENT_JOBS pandoc conversions running at once
+        while (( $(jobs -rp | wc -l) >= CONCURRENT_JOBS )); do
+            wait -n || true
+        done
+
         # Determine the corresponding .md.old file
         md_old_file="${md_file}.old"
 
         # Determine the source .md file
-        source_md="$SOURCE_DIR/${md_file#$TEMP_DIR/}"
+        source_md="$SOURCE_DIR/${md_file#"$TEMP_DIR"/}"
 
         # Check if the .md.old file exists
         if [[ ! -f "$md_old_file" ]]; then
@@ -319,6 +328,7 @@ rename_md_files() {
 
     # Wait for all background conversions to finish
     wait
+    }
 
     log_success "Renaming and conversion of new or modified .md files completed."
 }
@@ -330,7 +340,7 @@ handle_deletions() {
     # Find all .md.old files in TEMP_DIR
     find "$TEMP_DIR" -type f -name '*.md.old' | while IFS= read -r md_old_file; do
         # Determine the corresponding .md file in SOURCE_DIR
-        source_md="$SOURCE_DIR/${md_old_file#$TEMP_DIR/}"
+        source_md="$SOURCE_DIR/${md_old_file#"$TEMP_DIR"/}"
         source_md="${source_md%.md.old}.md"
 
         # Check if the source .md file exists
@@ -378,9 +388,9 @@ generate_index() {
 open_browser() {
     local index_file="$TEMP_DIR/index.html"
     if [[ -f "$index_file" ]]; then
-        log_info "Opening '$index_file' in qutebrowser..."
-        qutebrowser "$index_file" &
-        log_success "Opened '$index_file' in qutebrowser."
+        log_info "Opening '$index_file' in $BROWSER_CMD..."
+        "$BROWSER_CMD" "$index_file" &
+        log_success "Opened '$index_file' in $BROWSER_CMD."
     else
         handle_error "'$index_file' does not exist. Please ensure it is generated correctly." "$EXIT_FAILURE"
     fi
@@ -391,9 +401,15 @@ usage() {
     echo -e "${BOLD}Usage:${RESET} $0 [OPTIONS]"
     echo ""
     echo "Options:"
-    echo "  --index-wiki, -iw       Synchronize and convert Vimwiki to HTML, then open index.html in qutebrowser."
+    echo "  --index-wiki, -iw       Synchronize and convert Vimwiki to HTML, then open index.html in the browser."
+    echo "  --convert, -c FILE      Convert one Markdown file to HTML in /tmp/markdowndump and open it in the browser."
     echo "  --help, -h              Display this help message."
     echo "  --version, -V           Display the script's version."
+    echo ""
+    echo "Environment:"
+    echo "  VIMWIKI_DIR             Vimwiki source directory (default: \$HOME/vimwiki)."
+    echo "  VIMWIKI_CSS             CSS file for the HTML (default: \$HOME/.local/share/nvim/style.css)."
+    echo "  VIMWIKI_BROWSER         Browser command (default: qutebrowser)."
     echo ""
     echo "Examples:"
     echo "  $0 --index-wiki"
@@ -426,6 +442,7 @@ update_if_needed() {
 # ============================
 
 # Function to handle script termination gracefully
+# shellcheck disable=SC2329  # invoked by the trap below, not called directly
 cleanup() {
     log_warning "Script interrupted. Cleaning up..."
     # Terminate all background jobs
@@ -472,12 +489,12 @@ convert_single_file() {
 
     # Convert Markdown to HTML using pandoc with CSS and metadata
     if [[ -f "$CSS_FILE" ]]; then
-        if ! pandoc -f markdown -s --css="$CSS_FILE" --metadata title="$title" "$dest_md_file" -o "$temp_html_file"; then
+        if ! pandoc -f markdown -t html -s --css="$CSS_FILE" --metadata title="$title" "$dest_md_file" -o "$temp_html_file"; then
             handle_error "Failed to convert '$dest_md_file' to HTML." "$EXIT_CONVERSION"
         fi
     else
         log_warning "CSS file '$CSS_FILE' not found. Skipping CSS for '$dest_md_file'."
-        if ! pandoc -f markdown -s --metadata title="$title" "$dest_md_file" -o "$temp_html_file"; then
+        if ! pandoc -f markdown -t html -s --metadata title="$title" "$dest_md_file" -o "$temp_html_file"; then
             handle_error "Failed to convert '$dest_md_file' to HTML." "$EXIT_CONVERSION"
         fi
     fi
@@ -486,9 +503,9 @@ convert_single_file() {
     mv "$temp_html_file" "$html_file"
     log_info "Converted Markdown file '$dest_md_file' to HTML '$html_file'."
 
-    # Open the HTML file in qutebrowser
-    qutebrowser "$html_file" &
-    log_success "Opened '$html_file' in qutebrowser."
+    # Open the HTML file in the browser
+    "$BROWSER_CMD" "$html_file" &
+    log_success "Opened '$html_file' in $BROWSER_CMD."
 }
 
 # ============================
@@ -496,6 +513,15 @@ convert_single_file() {
 # ============================
 
 main() {
+    local action=""
+
+    # The log files live in TEMP_DIR, so it must exist before anything is logged
+    if [[ -e "$TEMP_DIR" && ! -d "$TEMP_DIR" ]]; then
+        echo -e "${RED}[ERROR]${RESET} TEMP_DIR ('$TEMP_DIR') exists but is not a directory."
+        exit "$EXIT_FAILURE"
+    fi
+    mkdir -p "$TEMP_DIR"
+
     # Parse command-line arguments
     if [[ $# -eq 0 ]]; then
         log_error "No arguments provided. Use --help for usage information."
@@ -545,25 +571,16 @@ main() {
             check_bash
             check_dependencies
             validate_paths
-            # Create TEMP_DIR if it doesn't exist
-            if [[ ! -d "$TEMP_DIR" ]]; then
-                log_info "Temporary directory '$TEMP_DIR' does not exist. Creating and performing full synchronization."
-                mkdir -p "$TEMP_DIR"
-                synchronize_markdown
-                rename_md_files
-                handle_deletions
-                generate_index
-            else
-                log_info "Temporary directory '$TEMP_DIR' already exists. Checking for updates."
-                update_if_needed
-            fi
+            # TEMP_DIR was created at startup; sync and convert whatever changed
+            update_if_needed
             open_browser
             log_success "All tasks completed successfully."
             exit "$EXIT_SUCCESS"
             ;;
         *)
             # This should not happen due to earlier checks
-            log_error "Invalid action." "$EXIT_FAILURE"
+            log_error "Invalid action."
+            exit "$EXIT_FAILURE"
             ;;
     esac
 }
